@@ -79,6 +79,13 @@ class PlayerManager(
     private var transitionExpectedAt: Long = 0L
     private val TRANSITION_TIMEOUT_MS = 3000L          // Force next clip if transition takes > 3s
 
+    // Error-skip: track consecutive onPlayerError hits on the SAME media item
+    // so a single corrupt/missing file can't wedge the loop in endless retries
+    private var lastErrorMediaId: String = ""
+    private var consecutiveErrorCount: Int = 0
+    private val MAX_CONSECUTIVE_ERRORS = 3             // Skip to next clip after 3 errors on same item
+    private val ERROR_RETRY_BACKOFF_MS = 5000L         // Backoff when there is nothing to skip to
+
     // Periodic playback reporting for dashboard freshness
     private val PLAYBACK_REPORT_INTERVAL_MS = 10_000L  // Report every 10 seconds while playing
 
@@ -94,6 +101,9 @@ class PlayerManager(
                     showIdleImage(false)
                     hideBlackOverlay()
                     transitionExpectedAt = 0  // Transition completed successfully
+                    // Successful playback — reset the error-skip counter
+                    consecutiveErrorCount = 0
+                    lastErrorMediaId = ""
                 }
                 Player.STATE_ENDED -> {
                     // Loop handled by REPEAT_MODE_ALL
@@ -153,10 +163,41 @@ class PlayerManager(
             sendPlaybackReport(filename, "ERROR")
             localLogger?.logPlaybackError(filename, error.message ?: "unknown")
 
+            // Count consecutive errors on the same item — a corrupt file
+            // errors every retry, so re-preparing forever wedges the loop
+            if (filename == lastErrorMediaId) {
+                consecutiveErrorCount++
+            } else {
+                lastErrorMediaId = filename
+                consecutiveErrorCount = 1
+            }
+
             // Attempt recovery
             try {
-                exoPlayer.prepare()
-                exoPlayer.playWhenReady = true
+                if (consecutiveErrorCount >= MAX_CONSECUTIVE_ERRORS && exoPlayer.mediaItemCount > 1) {
+                    // Same item failed repeatedly — skip it and keep the loop alive
+                    Timber.e("ExoPlayer Error: $filename failed $consecutiveErrorCount times - skipping to next clip")
+                    val nextIndex = (exoPlayer.currentMediaItemIndex + 1) % exoPlayer.mediaItemCount
+                    consecutiveErrorCount = 0
+                    lastErrorMediaId = ""
+                    exoPlayer.seekTo(nextIndex, 0)
+                    exoPlayer.prepare()
+                    exoPlayer.playWhenReady = true
+                } else if (consecutiveErrorCount >= MAX_CONSECUTIVE_ERRORS) {
+                    // Only one item in the playlist — nothing to skip to, retry with backoff
+                    Timber.w("ExoPlayer Error: $filename failed $consecutiveErrorCount times but is the only clip - retrying in ${ERROR_RETRY_BACKOFF_MS}ms")
+                    handler.postDelayed({
+                        try {
+                            exoPlayer.prepare()
+                            exoPlayer.playWhenReady = true
+                        } catch (e: Exception) {
+                            Timber.e(e, "Backoff recovery failed")
+                        }
+                    }, ERROR_RETRY_BACKOFF_MS)
+                } else {
+                    exoPlayer.prepare()
+                    exoPlayer.playWhenReady = true
+                }
             } catch (e: Exception) {
                 Timber.e(e, "Recovery failed")
             }
@@ -325,8 +366,11 @@ class PlayerManager(
 
     /**
      * Check if a video transition is taking too long and force the next clip.
+     * Only enforced while the player intends to play (playWhenReady) — a stale
+     * deadline must never force-resume a player the operator has paused.
      */
     private fun checkTransitionTimeout() {
+        if (!exoPlayer.playWhenReady) return
         if (transitionExpectedAt > 0 && System.currentTimeMillis() > transitionExpectedAt + TRANSITION_TIMEOUT_MS) {
             Timber.e("Transition watchdog: Transition timed out after ${TRANSITION_TIMEOUT_MS}ms, forcing next clip")
             transitionExpectedAt = 0
@@ -764,6 +808,10 @@ class PlayerManager(
                 activeTimelineTotalDuration = 0L
                 activeTimelineFilenames = emptyList()
 
+                // Clear pending transition deadline so the transition watchdog
+                // can't force-resume a paused player
+                transitionExpectedAt = 0L
+
                 // Pause ExoPlayer
                 exoPlayer.pause()
                 exoPlayer.playbackParameters = PlaybackParameters(1.0f)
@@ -909,6 +957,7 @@ class PlayerManager(
         handler.post {
             handler.removeCallbacks(timelineSyncRunnable)
             activeTimelineStart = 0L
+            transitionExpectedAt = 0L  // No transition expected once stopped
             exoPlayer.stop()
             exoPlayer.clearMediaItems()
             currentPlaylistSignature = ""
@@ -927,6 +976,10 @@ class PlayerManager(
             // Clear timeline state so legacy PLAY can resume afterward
             handler.removeCallbacks(timelineSyncRunnable)
             activeTimelineStart = 0L
+
+            // Clear pending transition deadline so the transition watchdog
+            // can't force-resume a paused player
+            transitionExpectedAt = 0L
 
             exoPlayer.pause()
             showBlackOverlay()  // Show black screen instead of frozen frame
