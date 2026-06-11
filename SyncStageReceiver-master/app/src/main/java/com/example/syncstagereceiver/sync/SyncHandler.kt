@@ -54,6 +54,14 @@ class SyncHandler(
 
     data class FileManifest(val id: String, val name: String, val url: String, val hash: String)
 
+    /**
+     * Marker thrown by secureDownload when a partial .tmp file should NOT
+     * be deleted — the next retry can resume from where we left off via
+     * the Range header. Used for transient network failures.
+     */
+    private class TransientDownloadException(message: String, cause: Throwable?) :
+        Exception(message, cause)
+
     fun handleSyncPlaylist(jsonPayload: String) {
         // Serialize cancel-and-start under a mutex so a new SYNC_PLAYLIST
         // cannot race the tail of a cancelling job still writing .tmp files.
@@ -229,7 +237,7 @@ class SyncHandler(
             }
         }
 
-        Timber.i("Downloading ${file.name} to staging...")
+        Timber.i("Downloading ${file.name} to staging (resuming from $downloadedBytes bytes)...")
 
         val connection = URL(file.url).openConnection() as HttpURLConnection
         connection.connectTimeout = 30000
@@ -242,38 +250,74 @@ class SyncHandler(
         try {
             val responseCode = connection.responseCode
             if (responseCode != HttpURLConnection.HTTP_OK && responseCode != HttpURLConnection.HTTP_PARTIAL) {
-                if (responseCode == 416) tempFile.delete() // Invalid range
-                throw Exception("Server returned code: $responseCode")
+                // 416 means the partial .tmp we have is incompatible with the
+                // current server-side file (truncated upload, wrong size,
+                // stale .tmp from a different file). Wipe it so the next
+                // attempt starts fresh.
+                if (responseCode == 416) {
+                    tempFile.delete()
+                    throw Exception("Server returned 416 Range Not Satisfiable; reset .tmp")
+                }
+                // 4xx (404/403/etc) → URL is bad or asset gone; .tmp can't
+                // be salvaged from a different URL. Delete it.
+                if (responseCode in 400..499) {
+                    tempFile.delete()
+                    throw Exception("Server returned $responseCode (client error); reset .tmp")
+                }
+                // 5xx → server hiccup. Keep the .tmp so the next retry can
+                // resume from the same byte offset via the Range header.
+                throw TransientDownloadException(
+                    "Server returned $responseCode (transient); keeping .tmp for resume",
+                    null,
+                )
             }
 
             val append = (responseCode == HttpURLConnection.HTTP_PARTIAL)
 
-            connection.inputStream.use { input ->
-                FileOutputStream(tempFile, append).use { output ->
-                    val buffer = ByteArray(8192)
-                    var bytesRead: Int
-                    while (input.read(buffer).also { bytesRead = it } != -1) {
-                        output.write(buffer, 0, bytesRead)
+            try {
+                connection.inputStream.use { input ->
+                    FileOutputStream(tempFile, append).use { output ->
+                        val buffer = ByteArray(8192)
+                        var bytesRead: Int
+                        while (input.read(buffer).also { bytesRead = it } != -1) {
+                            output.write(buffer, 0, bytesRead)
+                        }
                     }
                 }
+            } catch (e: java.io.IOException) {
+                // Mid-stream IO failure (connection dropped, socket reset,
+                // read timeout). The bytes we already wrote to tempFile are
+                // good — keep them so the next retry's Range header picks up
+                // exactly where this attempt stopped. The previous behaviour
+                // deleted tempFile here, so a 100MB video on a flaky link
+                // restarted from byte 0 every retry and on bad networks
+                // could never finish.
+                throw TransientDownloadException(
+                    "Mid-stream IO failure (${e.message}); keeping .tmp at ${tempFile.length()} bytes for resume",
+                    e,
+                )
             }
 
             // Verify hash (skip if controller didn't provide one)
             if (file.hash.isNotEmpty()) {
                 val downloadedHash = verificationUtils.getFileSha256(tempFile)
                 if (downloadedHash == null || !downloadedHash.equals(file.hash, ignoreCase = true)) {
+                    // Bytes we have are corrupt — Range-resume would only
+                    // append more bad bytes. Delete and start fresh.
                     tempFile.delete()
-                    throw Exception("Hash mismatch for ${file.name}")
+                    throw Exception("Hash mismatch for ${file.name}; reset .tmp")
                 }
             }
 
             Timber.i("Download completed: ${file.name}")
 
         } catch (e: Exception) {
-            Timber.w("Download interrupted for ${file.name}: ${e.message}")
-            if (tempFile.exists()) {
-                tempFile.delete()
-            }
+            // Permanent failures already deleted .tmp above. Transient
+            // failures explicitly kept it. Nothing to do here except
+            // propagate — DO NOT blanket-delete .tmp on every exception
+            // (the previous behaviour) because it defeated every retry's
+            // Range-resume on flaky networks.
+            Timber.w("Download interrupted for ${file.name}: ${e.message} (.tmp size=${if (tempFile.exists()) tempFile.length() else -1L})")
             throw e
         } finally {
             connection.disconnect()
